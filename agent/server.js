@@ -468,7 +468,7 @@ function getBotGitStatus(botId) {
 
     if (repoUrl) {
       try {
-        const lsRemoteOutput = execSync(`git ls-remote origin refs/heads/${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 6000 }).toString().trim();
+        const lsRemoteOutput = execSync(`git ls-remote origin refs/heads/${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 6000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }).toString().trim();
         if (lsRemoteOutput) {
           const parts = lsRemoteOutput.split(/\s+/);
           if (parts[0]) {
@@ -504,7 +504,7 @@ function getBotGitStatus(botId) {
   }
 }
 
-function performGitPull(botId) {
+function performGitPull(botId, overrideToken) {
   const botDir = path.join(BOTS_DIR, botId);
   const active = activeProcesses.get(botId);
   const wasOnline = active && (active.status === 'online' || active.status === 'starting');
@@ -515,17 +515,42 @@ function performGitPull(botId) {
     const bots = getBots();
     const botConfig = bots.find((b) => b.id === botId);
     const branch = botConfig?.gitBranch || 'main';
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+
+    // If an updated/valid token is provided, update remote origin URL automatically
+    if (overrideToken && typeof overrideToken === 'string' && overrideToken.trim().length > 10) {
+      try {
+        const curRemote = execSync('git remote get-url origin', { cwd: botDir, stdio: 'pipe' }).toString().trim();
+        let updatedRemote = curRemote;
+        const cleanTok = overrideToken.trim();
+        if (curRemote.includes('@github.com/')) {
+          updatedRemote = curRemote.replace(/https:\/\/[^@]+@github\.com\//, `https://${cleanTok}@github.com/`);
+        } else if (curRemote.startsWith('https://github.com/')) {
+          updatedRemote = curRemote.replace('https://github.com/', `https://${cleanTok}@github.com/`);
+        }
+        if (updatedRemote !== curRemote) {
+          execSync(`git remote set-url origin "${updatedRemote}"`, { cwd: botDir, stdio: 'pipe', env: gitEnv });
+          broadcastLog(botId, `🔑 [GitHub Sync] Token di autenticazione GitHub aggiornato nel repository.`);
+          if (botConfig && botConfig.gitRepo && botConfig.gitRepo.includes('@github.com/')) {
+            botConfig.gitRepo = botConfig.gitRepo.replace(/https:\/\/[^@]+@github\.com\//, `https://${cleanTok}@github.com/`);
+            saveBots(bots);
+          }
+        }
+      } catch (tokErr) {
+        // Non-fatal
+      }
+    }
 
     // Step 1: Discard local modifications to tracked files (like package-lock.json modified by npm install)
     try {
-      execSync('git reset --hard HEAD', { cwd: botDir, stdio: 'pipe', timeout: 15000 });
+      execSync('git reset --hard HEAD', { cwd: botDir, stdio: 'pipe', timeout: 15000, env: gitEnv });
     } catch {}
 
     // Step 2: Fetch latest updates from remote origin
-    execSync(`git fetch origin ${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 30000 });
+    execSync(`git fetch origin ${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 30000, env: gitEnv });
 
     // Step 3: Hard reset to remote branch to guarantee clean sync without merge conflicts
-    execSync(`git reset --hard origin/${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 30000 });
+    execSync(`git reset --hard origin/${branch}`, { cwd: botDir, stdio: 'pipe', timeout: 30000, env: gitEnv });
 
     let pullOutput = '';
     try {
@@ -566,8 +591,17 @@ function performGitPull(botId) {
     const updatedStatus = getBotGitStatus(botId);
     return { success: true, message: 'Repository sincronizzato con successo', gitStatus: updatedStatus };
   } catch (err) {
-    broadcastLog(botId, `❌ [GitHub Sync] Errore durante git pull: ${err.message}`);
-    return { success: false, error: err.message };
+    let friendlyError = err.message;
+    if (
+      friendlyError.includes('could not read Password') ||
+      friendlyError.includes('Authentication failed') ||
+      friendlyError.includes('terminal prompts disabled') ||
+      friendlyError.includes('Invalid username or password')
+    ) {
+      friendlyError = "Token GitHub scaduto o non valido! Genera un nuovo Token (Classic) con permesso 'repo' su GitHub e ricollega il tuo account nella dashboard.";
+    }
+    broadcastLog(botId, `❌ [GitHub Sync] Errore durante git pull: ${friendlyError}`);
+    return { success: false, error: friendlyError };
   }
 }
 
@@ -587,7 +621,7 @@ function performGitClone(botId, repoUrl, branch = 'main') {
     }
 
     const cloneCmd = `git clone -b ${branch} --single-branch "${repoUrl}" "${botDir}"`;
-    execSync(cloneCmd, { stdio: 'pipe', timeout: 60000 });
+    execSync(cloneCmd, { stdio: 'pipe', timeout: 60000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
     broadcastLog(botId, `✅ [GitHub Clone] Repository clonato con successo!`);
 
     // Install dependencies
@@ -621,8 +655,12 @@ function performGitClone(botId, repoUrl, branch = 'main') {
     const gitStatus = getBotGitStatus(botId);
     return { success: true, message: 'Clonazione completata', gitStatus };
   } catch (err) {
-    broadcastLog(botId, `❌ [GitHub Clone] Errore clonazione: ${err.message}`);
-    return { success: false, error: err.message };
+    let friendlyError = err.message;
+    if (friendlyError.includes('could not read Password') || friendlyError.includes('Authentication failed') || friendlyError.includes('terminal prompts disabled') || friendlyError.includes('Invalid username or password')) {
+      friendlyError = "Token GitHub scaduto o non valido! Genera un nuovo Token (Classic) con permesso 'repo' su GitHub e ricollega il tuo account nella dashboard.";
+    }
+    broadcastLog(botId, `❌ [GitHub Clone] Errore clonazione: ${friendlyError}`);
+    return { success: false, error: friendlyError };
   }
 }
 
@@ -711,6 +749,21 @@ app.put('/api/bots/:id', (req, res) => {
   bots[index] = updated;
   saveBots(bots);
 
+  if (req.body.gitRepo) {
+    const botDir = path.join(BOTS_DIR, id);
+    if (fs.existsSync(path.join(botDir, '.git'))) {
+      try {
+        execSync(`git remote set-url origin "${req.body.gitRepo}"`, {
+          cwd: botDir,
+          stdio: 'pipe',
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        });
+      } catch (err) {
+        console.error(`Failed to update git remote url for bot ${id}:`, err.message);
+      }
+    }
+  }
+
   const active = activeProcesses.get(id);
   if (active) active.config = updated;
 
@@ -788,7 +841,8 @@ app.get('/api/bots/:id/git/status', (req, res) => {
 
 app.post('/api/bots/:id/git/pull', (req, res) => {
   const { id } = req.params;
-  const result = performGitPull(id);
+  const token = req.body?.token;
+  const result = performGitPull(id, token);
   res.json(result);
 });
 

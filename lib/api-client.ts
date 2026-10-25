@@ -285,12 +285,18 @@ export const ApiClient = {
     }
   },
 
-  async pullGit(id: string): Promise<any> {
+  async pullGit(id: string, token?: string): Promise<any> {
     try {
       const base = getBaseUrl();
+      const activeToken =
+        token ||
+        (typeof window !== "undefined"
+          ? localStorage.getItem("github_personal_token") || ""
+          : "");
       const res = await fetch(`${base}/api/bots/${id}/git/pull`, {
         method: "POST",
         headers: getHeaders(),
+        body: JSON.stringify({ token: activeToken }),
       });
       return await res.json();
     } catch (err: any) {
