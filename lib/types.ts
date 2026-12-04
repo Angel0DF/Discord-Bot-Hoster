@@ -8,8 +8,8 @@ export interface BotEnvironmentVar {
 }
 
 export interface BotStats {
-  cpu: number; // percentage
-  memory: number; // in bytes
+  cpu: number | null; // percentage
+  memory: number | null; // in bytes
   uptime: number; // in seconds
   pid?: number;
 }

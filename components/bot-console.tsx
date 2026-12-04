@@ -157,7 +157,7 @@ export const BotConsole = ({ bot, onPowerAction, isActionLoading }: BotConsolePr
 
         {/* Action Controls */}
         <div className="flex items-center gap-2">
-          {bot.status === "offline" || bot.status === "error" ? (
+          {bot.status === "offline" || (bot.status === "error" && !bot.stats.pid) ? (
             <button
               onClick={() => onPowerAction("start")}
               disabled={isActionLoading}
@@ -170,7 +170,7 @@ export const BotConsole = ({ bot, onPowerAction, isActionLoading }: BotConsolePr
             <>
               <button
                 onClick={() => onPowerAction("restart")}
-                disabled={isActionLoading}
+                disabled={isActionLoading || bot.status === "stopping"}
                 className="flex items-center gap-1.5 rounded-lg bg-amber-600/20 text-amber-300 border border-amber-500/30 px-3 py-1.5 text-xs font-medium hover:bg-amber-600/30 disabled:opacity-50"
               >
                 <RotateCw className={`h-3.5 w-3.5 ${isActionLoading ? "animate-spin" : ""}`} />

@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { BotState } from "@/lib/types";
 import { ApiClient } from "@/lib/api-client";
 import {
@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 
 interface BootOrderModalProps {
-  isOpen: boolean;
   onClose: () => void;
   bots: BotState[];
   onBotsUpdated: () => void;
@@ -28,44 +27,28 @@ interface OrderItem {
   runtime: string;
   bootOrder: number;
   startDelay: number;
-  status: string;
 }
 
 export const BootOrderModal = ({
-  isOpen,
   onClose,
   bots,
   onBotsUpdated,
 }: BootOrderModalProps) => {
-  const [items, setItems] = useState<OrderItem[]>([]);
+  const [items, setItems] = useState<OrderItem[]>(() =>
+    [...bots]
+      .sort((a, b) => (a.config.bootOrder ?? 999) - (b.config.bootOrder ?? 999))
+      .map((bot, index) => ({
+        id: bot.id,
+        name: bot.config.name,
+        runtime: bot.config.runtime,
+        bootOrder: bot.config.bootOrder ?? index + 1,
+        startDelay: bot.config.startDelay ?? (index === 0 ? 0 : 5),
+      }))
+  );
   const [isSaving, setIsSaving] = useState(false);
   const [isStartingAll, setIsStartingAll] = useState(false);
   const [saved, setSaved] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (isOpen) {
-      // Sort existing bots by bootOrder or index
-      const sorted = [...bots].sort((a, b) => {
-        const orderA = a.config.bootOrder ?? 999;
-        const orderB = b.config.bootOrder ?? 999;
-        return orderA - orderB;
-      });
-
-      setItems(
-        sorted.map((b, idx) => ({
-          id: b.id,
-          name: b.config.name,
-          runtime: b.config.runtime,
-          bootOrder: b.config.bootOrder ?? idx + 1,
-          startDelay: b.config.startDelay ?? (idx === 0 ? 0 : 5),
-          status: b.status,
-        }))
-      );
-    }
-  }, [isOpen, bots]);
-
-  if (!isOpen) return null;
 
   const moveItem = (index: number, direction: "up" | "down") => {
     const targetIndex = direction === "up" ? index - 1 : index + 1;
@@ -110,10 +93,12 @@ export const BootOrderModal = ({
           setFeedbackMsg(null);
         }, 3000);
       } else {
-        setFeedbackMsg(res.error || "Errore durante il salvataggio");
+        throw new Error(res.error || "Errore durante il salvataggio");
       }
+      return true;
     } catch (err: any) {
       setFeedbackMsg(err.message || "Errore di connessione");
+      return false;
     } finally {
       setIsSaving(false);
     }
@@ -122,9 +107,10 @@ export const BootOrderModal = ({
   const handleStartAll = async () => {
     setIsStartingAll(true);
     try {
-      await handleSave();
-      await ApiClient.startAllInOrder();
-      setFeedbackMsg("Avvio sequenziale iniziato con successo!");
+      if (!(await handleSave())) return;
+      const result = await ApiClient.startAllInOrder();
+      if (!result.success) throw new Error(result.error || result.message || "Errore nell'avvio sequenziale");
+      setFeedbackMsg(result.message || "Avvio sequenziale in corso");
       setTimeout(() => {
         onBotsUpdated();
         onClose();
@@ -166,7 +152,7 @@ export const BootOrderModal = ({
         <div className="mb-5 rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-3.5 text-xs text-indigo-200 flex items-start gap-2.5">
           <Sparkles className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
           <p className="text-[11px] leading-relaxed">
-            <strong>Consiglio:</strong> Posiziona <strong>Lavalink</strong> al <strong>#1</strong> con <strong>0s di ritardo</strong>, e il tuo bot musicale <strong>MBOT</strong> al <strong>#2</strong> con <strong>5-10s di ritardo</strong> per consentire al server audio di avviarsi prima del bot.
+            Se <strong>MBOT</strong> usa <strong>Lavalink</strong> sullo stesso host, la sequenza avvia Lavalink per primo e attende che risponda.
           </p>
         </div>
 
@@ -258,7 +244,7 @@ export const BootOrderModal = ({
           <button
             type="button"
             onClick={handleStartAll}
-            disabled={isStartingAll || items.length === 0}
+            disabled={isStartingAll || isSaving || items.length === 0}
             className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-600/20 px-4 py-2.5 text-xs font-medium text-emerald-300 hover:bg-emerald-600/30 transition-colors disabled:opacity-50 cursor-pointer"
           >
             <Play className="h-3.5 w-3.5 fill-current" />

@@ -89,6 +89,8 @@ export const BotDetailView = ({
         </div>
       </div>
 
+      {bot.error && <p className="break-words text-sm text-rose-300">{bot.error}</p>}
+
       {/* GitHub Real-time Synchronization Widget */}
       <GitHubSyncWidget
         botId={bot.id}

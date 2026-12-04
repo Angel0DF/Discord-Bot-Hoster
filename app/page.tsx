@@ -27,6 +27,7 @@ export default function Home() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [activeMainTab, setActiveMainTab] = useState<"bots" | "proxmox">("bots");
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [isConnected, setIsConnected] = useState(true);
   const [isRemote, setIsRemote] = useState(false);
 
@@ -73,11 +74,13 @@ export default function Home() {
 
   const handlePowerAction = async (botId: string, action: "start" | "stop" | "restart") => {
     setActionLoadingId(botId);
+    setActionError(null);
     try {
-      await ApiClient.powerAction(botId, action);
+      const result = await ApiClient.powerAction(botId, action);
+      if (!result.success) setActionError(result.error || result.message || "Comando non completato");
       await fetchBots();
     } catch (err) {
-      console.error("Power action failed:", err);
+      setActionError(err instanceof Error ? err.message : "Comando non completato");
     } finally {
       setActionLoadingId(null);
     }
@@ -89,10 +92,16 @@ export default function Home() {
   };
 
   const handleBotDeleted = async (botId: string) => {
+    setActionError(null);
     try {
-      await ApiClient.deleteBot(botId);
+      const result = await ApiClient.deleteBot(botId);
+      if (!result.success) {
+        setActionError(result.error || "Eliminazione non completata");
+        return;
+      }
     } catch (err) {
-      console.error("Delete bot error:", err);
+      setActionError(err instanceof Error ? err.message : "Eliminazione non completata");
+      return;
     }
     setSelectedBotId(null);
     fetchBots();
@@ -124,6 +133,12 @@ export default function Home() {
 
       {/* Main Content Container */}
       <main className="relative z-10 mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        {actionError && (
+          <div role="alert" className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+            <p>{actionError}</p>
+            <button type="button" className="text-xs underline" onClick={() => setActionError(null)}>Chiudi</button>
+          </div>
+        )}
         {/* Banner if connection to Proxmox is down */}
         {!isConnected && isRemote && (
           <div className="mb-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200 flex items-center justify-between">
@@ -291,12 +306,13 @@ export default function Home() {
       />
 
       {/* Boot Order & Sequence Modal */}
-      <BootOrderModal
-        isOpen={isBootOrderModalOpen}
-        onClose={() => setIsBootOrderModalOpen(false)}
-        bots={bots}
-        onBotsUpdated={fetchBots}
-      />
+      {isBootOrderModalOpen && (
+        <BootOrderModal
+          onClose={() => setIsBootOrderModalOpen(false)}
+          bots={bots}
+          onBotsUpdated={fetchBots}
+        />
+      )}
     </div>
   );
 }

@@ -26,6 +26,7 @@ interface BotCardProps {
 
 export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCardProps) => {
   const isOnline = bot.status === "online";
+  const canStop = isOnline || bot.status === "starting" || !!bot.stats.pid;
   const glowColor = isOnline ? "emerald" : bot.status === "error" ? "rose" : "indigo";
 
   return (
@@ -91,7 +92,7 @@ export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCa
               <span>CPU</span>
             </div>
             <p className="text-xs font-mono font-semibold text-zinc-200 mt-0.5">
-              {isOnline ? `${bot.stats.cpu}%` : "0%"}
+              {bot.stats.cpu != null ? `${bot.stats.cpu}%` : "—"}
             </p>
           </div>
 
@@ -101,7 +102,7 @@ export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCa
               <span>RAM</span>
             </div>
             <p className="text-xs font-mono font-semibold text-zinc-200 mt-0.5">
-              {isOnline ? formatBytes(bot.stats.memory) : "0 B"}
+              {bot.stats.memory ? formatBytes(bot.stats.memory) : "—"}
             </p>
           </div>
 
@@ -111,17 +112,18 @@ export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCa
               <span>Uptime</span>
             </div>
             <p className="text-xs font-mono font-semibold text-zinc-200 mt-0.5">
-              {isOnline ? formatUptime(bot.stats.uptime) : "Offline"}
+              {isOnline || bot.stats.uptime > 0 ? formatUptime(bot.stats.uptime) : "—"}
             </p>
           </div>
         </div>
+        {bot.error && <p className="mt-3 break-words text-xs text-rose-300">{bot.error}</p>}
       </div>
 
       {/* Footer Controls */}
       <div className="mt-5 flex items-center justify-between border-t border-zinc-800/80 pt-3">
         {/* Power Action Buttons */}
         <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-          {isOnline ? (
+          {canStop ? (
             <>
               <button
                 type="button"
@@ -142,7 +144,7 @@ export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCa
                   e.stopPropagation();
                   onPowerAction(bot.id, "restart");
                 }}
-                disabled={isActionLoading}
+                disabled={isActionLoading || bot.status === "stopping"}
                 className="flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/20 disabled:opacity-50"
                 title="Riavvia Bot"
               >
@@ -157,7 +159,7 @@ export const BotCard = ({ bot, onSelect, onPowerAction, isActionLoading }: BotCa
                 e.stopPropagation();
                 onPowerAction(bot.id, "start");
               }}
-              disabled={isActionLoading || bot.status === "starting"}
+              disabled={isActionLoading || bot.status === "stopping"}
               className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5 fill-current" />

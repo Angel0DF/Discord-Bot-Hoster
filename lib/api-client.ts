@@ -98,17 +98,10 @@ export const ApiClient = {
   },
 
   async getBots(): Promise<BotState[]> {
-    try {
-      const base = getBaseUrl();
-      const res = await fetch(`${base}/api/bots`, {
-        headers: getHeaders(),
-      });
-      const data = await res.json();
-      return data.success ? data.bots : [];
-    } catch (err) {
-      console.error("Failed to fetch bots:", err);
-      return [];
-    }
+    const res = await fetch(`${getBaseUrl()}/api/bots`, { headers: getHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || `Errore HTTP ${res.status}`);
+    return data.bots;
   },
 
   async getBot(id: string): Promise<BotState | null> {

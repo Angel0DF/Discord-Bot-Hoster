@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getBotState, stopBot } from '@/lib/runner';
+import { getBotState, stopBot, forgetBot } from '@/lib/runner';
 import { getAllBots, getBotById, saveBots, deleteBotFolder } from '@/lib/storage';
 
 export async function GET(
@@ -53,11 +53,15 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
-    await stopBot(id);
+    const stopped = await stopBot(id);
+    if (!stopped.success) {
+      return NextResponse.json({ success: false, error: stopped.message }, { status: 409 });
+    }
     deleteBotFolder(id);
 
     const bots = getAllBots().filter((b) => b.id !== id);
     saveBots(bots);
+    forgetBot(id);
 
     return NextResponse.json({ success: true, message: 'Bot eliminato con successo' });
   } catch (error: any) {

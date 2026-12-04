@@ -4,8 +4,8 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn, exec, execSync } = require('child_process');
-const pidusage = require('pidusage');
+const { execSync } = require('child_process');
+const { createBotRunner } = require('./runner');
 let AdmZip;
 try { AdmZip = require('adm-zip'); } catch {}
 
@@ -38,11 +38,6 @@ app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '150mb' }));
 app.use(express.urlencoded({ limit: '150mb', extended: true }));
 
-// In-memory active processes
-const activeProcesses = new Map();
-const logListeners = new Map();
-const MAX_LOG_LINES = 1000;
-
 // Middleware for authentication
 app.use((req, res, next) => {
   // Allow OPTIONS preflight and health ping without auth
@@ -73,286 +68,13 @@ function saveBots(bots) {
   fs.writeFileSync(BOTS_FILE, JSON.stringify(bots, null, 2));
 }
 
-function broadcastLog(botId, text) {
-  let active = activeProcesses.get(botId);
-  const formatted = `[${new Date().toLocaleTimeString()}] ${text}`;
-
-  if (active) {
-    active.logs.push(formatted);
-    if (active.logs.length > MAX_LOG_LINES) active.logs.shift();
-  }
-
-  const listeners = logListeners.get(botId);
-  if (listeners) {
-    listeners.forEach((cb) => cb(formatted));
-  }
-}
-
-// Bot Runner Functions
-function resolveCommand(config, botDir) {
-  if (config.startCommand && config.startCommand.trim().length > 0) {
-    const parts = config.startCommand.trim().split(' ');
-    return { command: parts[0], args: parts.slice(1) };
-  }
-
-  const isWindows = process.platform === 'win32';
-  if (config.runtime === 'python') {
-    const venvPython = isWindows
-      ? path.join(botDir, '.venv', 'Scripts', 'python.exe')
-      : path.join(botDir, '.venv', 'bin', 'python');
-
-    if (fs.existsSync(venvPython)) return { command: venvPython, args: [config.mainFile || 'main.py'] };
-    const pythonCmd = isWindows ? 'python' : 'python3';
-    return { command: pythonCmd, args: [config.mainFile || 'main.py'] };
-  }
-
-  if (config.runtime === 'bun') {
-    return { command: 'bun', args: ['run', config.mainFile || 'index.js'] };
-  }
-
-  if (config.runtime === 'java') {
-    return { command: 'java', args: ['-jar', config.mainFile || 'Lavalink.jar'] };
-  }
-
-  return { command: 'node', args: [config.mainFile || 'index.js'] };
-}
-
-function startBotProcess(botId) {
-  const bots = getBots();
-  const config = bots.find((b) => b.id === botId);
-  if (!config) return { success: false, message: 'Bot non trovato' };
-
-  let active = activeProcesses.get(botId);
-  if (active && (active.status === 'online' || active.status === 'starting')) {
-    return { success: false, message: 'Bot già in esecuzione' };
-  }
-
-  const botDir = path.join(BOTS_DIR, botId);
-  if (!fs.existsSync(botDir)) fs.mkdirSync(botDir, { recursive: true });
-
-  // Parse any .env file on disk if present
-  let diskEnv = {};
-  const envFilePath = path.join(botDir, '.env');
-  if (fs.existsSync(envFilePath)) {
-    try {
-      const lines = fs.readFileSync(envFilePath, 'utf8').split(/\r?\n/);
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eq = trimmed.indexOf('=');
-        if (eq > 0) {
-          const k = trimmed.substring(0, eq).trim();
-          let v = trimmed.substring(eq + 1).trim();
-          if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-            v = v.substring(1, v.length - 1);
-          }
-          if (k) diskEnv[k] = v;
-        }
-      }
-    } catch {}
-  }
-
-  const env = {
-    ...process.env,
-    ...diskEnv,
-    ...(config.env || {}),
-    BOT_ID: botId,
-    NODE_ENV: 'production',
-  };
-
-  const { command, args } = resolveCommand(config, botDir);
-
-  const existingLogs = active ? active.logs : [];
-  if (!active) {
-    active = {
-      process: null,
-      config,
-      status: 'starting',
-      logs: existingLogs,
-      startTime: Date.now(),
-      restartsCount: 0,
-      manuallyStopped: false,
-      stats: { cpu: 0, memory: 0, uptime: 0, pid: 0 },
-    };
-    activeProcesses.set(botId, active);
-  } else {
-    active.config = config;
-    active.status = 'starting';
-    active.startTime = Date.now();
-    active.manuallyStopped = false;
-    active.restartsCount = 0;
-  }
-
-  broadcastLog(botId, `⚡ [Proxmox Agent] Avvio comando: ${command} ${args.join(' ')}`);
-
-  try {
-    const child = spawn(command, args, {
-      cwd: botDir,
-      env,
-      shell: process.platform === 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    active.process = child;
-    if (child.pid) {
-      active.status = 'online';
-      active.stats.pid = child.pid;
-    }
-
-    child.stdout?.on('data', (d) => {
-      if (active && active.status !== 'online') {
-        active.status = 'online';
-      }
-      d.toString().split(/\r?\n/).filter(Boolean).forEach((line) => broadcastLog(botId, line));
-    });
-
-    child.stderr?.on('data', (d) => {
-      d.toString().split(/\r?\n/).filter(Boolean).forEach((line) => broadcastLog(botId, `⚠️ ${line}`));
-    });
-
-    child.on('spawn', () => {
-      if (active) {
-        active.status = 'online';
-        active.stats.pid = child.pid;
-        broadcastLog(botId, `🟢 [Proxmox Agent] Bot avviato con PID ${child.pid}`);
-      }
-    });
-
-    child.on('error', (err) => {
-      broadcastLog(botId, `❌ [Proxmox Agent] Errore di avvio: ${err.message}`);
-      if (active) active.status = 'error';
-    });
-
-    child.on('close', (code, signal) => {
-      broadcastLog(botId, `🛑 [Proxmox Agent] Processo terminato (Codice: ${code}, Segnale: ${signal || 'none'})`);
-      if (active) {
-        if (active.statsInterval) clearInterval(active.statsInterval);
-        active.stats = { cpu: 0, memory: 0, uptime: 0 };
-
-        // Keep-Alive Watchdog: NEVER auto-restart if the bot was manually stopped by user
-        if (active.manuallyStopped || !config.enabled || active.status === 'stopped_by_user' || active.status === 'offline' || active.status === 'restarting') {
-          if (active.status !== 'restarting') {
-            active.status = 'offline';
-          }
-          return;
-        }
-
-        // Only auto-restart if it crashed unexpectedly while meant to be online
-        if (config.autoRestart !== false) {
-          active.restartsCount++;
-          const delay = Math.min(10000, (config.restartDelay || 2000));
-          broadcastLog(botId, `🔄 [Auto-Restart] Crash imprevisto. Riavvio in corso tra ${delay / 1000}s...`);
-          active.status = 'starting';
-          active.restartTimeout = setTimeout(() => startBotProcess(botId), delay);
-          return;
-        }
-
-        active.status = code === 0 ? 'offline' : 'error';
-      }
-    });
-
-    if (active.statsInterval) clearInterval(active.statsInterval);
-    active.statsInterval = setInterval(async () => {
-      if (active && active.process && active.process.pid && active.status === 'online') {
-        try {
-          const stats = await pidusage(active.process.pid);
-          active.stats = {
-            cpu: Math.round(stats.cpu * 10) / 10,
-            memory: stats.memory,
-            uptime: Math.floor((Date.now() - active.startTime) / 1000),
-            pid: active.process.pid,
-          };
-          if (active.stats.uptime > 60 && active.restartsCount > 0) {
-            active.restartsCount = 0;
-          }
-        } catch {}
-      }
-    }, 2000);
-
-    // Persist enabled state in bots.json
-    const allBots = getBots();
-    const bIndex = allBots.findIndex((b) => b.id === botId);
-    if (bIndex !== -1) {
-      allBots[bIndex].enabled = true;
-      saveBots(allBots);
-    }
-
-    return { success: true, message: 'Bot avviato' };
-  } catch (err) {
-    broadcastLog(botId, `❌ [Proxmox Agent] Errore: ${err.message}`);
-    return { success: false, message: err.message };
-  }
-}
-
-function stopBotProcess(botId) {
-  const active = activeProcesses.get(botId);
-  const allBots = getBots();
-  const bIndex = allBots.findIndex((b) => b.id === botId);
-  if (bIndex !== -1) {
-    allBots[bIndex].enabled = false;
-    saveBots(allBots);
-  }
-
-  if (!active || !active.process || active.status === 'offline') {
-    if (active) {
-      active.status = 'offline';
-      active.process = null;
-      active.manuallyStopped = true;
-    }
-    return { success: true, message: 'Bot già offline' };
-  }
-
-  active.manuallyStopped = true;
-  active.status = 'offline';
-  if (active.restartTimeout) clearTimeout(active.restartTimeout);
-  if (active.statsInterval) clearInterval(active.statsInterval);
-
-  broadcastLog(botId, `🛑 [Proxmox Agent] Arresto manuale del bot...`);
-  const pid = active.process.pid;
-
-  if (pid) {
-    if (process.platform === 'win32') {
-      try { execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' }); } catch {}
-    } else {
-      try { process.kill(-pid, 'SIGKILL'); } catch {}
-      try { process.kill(pid, 'SIGKILL'); } catch {}
-      try { active.process.kill('SIGKILL'); } catch {}
-      try { execSync(`kill -9 ${pid} 2>/dev/null`, { stdio: 'ignore' }); } catch {}
-    }
-  }
-
-  active.process = null;
-  active.status = 'offline';
-  active.stats = { cpu: 0, memory: 0, uptime: 0 };
-  broadcastLog(botId, `⚪ [Proxmox Agent] Bot arrestato con successo.`);
-  return { success: true, message: 'Bot arrestato' };
-}
-
-function restartBotProcess(botId) {
-  const active = activeProcesses.get(botId);
-  if (active) {
-    active.manuallyStopped = false;
-    active.status = 'restarting';
-    if (active.restartTimeout) clearTimeout(active.restartTimeout);
-    if (active.statsInterval) clearInterval(active.statsInterval);
-    if (active.process && active.process.pid) {
-      try {
-        if (process.platform === 'win32') {
-          exec(`taskkill /pid ${active.process.pid} /T /F`, () => {});
-        } else {
-          active.process.kill('SIGKILL');
-        }
-      } catch {}
-    }
-  }
-
-  broadcastLog(botId, `🔄 [Proxmox Agent] Riavvio immediato del bot...`);
-  setTimeout(() => {
-    startBotProcess(botId);
-  }, 400);
-
-  return { success: true, message: 'Riavvio in corso' };
-}
+const runner = createBotRunner({
+  listBots: getBots,
+  saveBots,
+  directory: BOTS_DIR,
+  label: 'Proxmox Agent',
+});
+const { log: broadcastLog, restart: restartBotProcess } = runner;
 
 // System stats calculation
 let prevCpus = os.cpus();
@@ -399,30 +121,7 @@ app.get('/api/system', (req, res) => {
 });
 
 app.get('/api/bots', (req, res) => {
-  const configs = getBots();
-  const states = configs.map((config) => {
-    const active = activeProcesses.get(config.id);
-    let status = 'offline';
-    if (active) {
-      if (active.manuallyStopped || active.status === 'offline' || active.status === 'stopped_by_user') {
-        status = 'offline';
-      } else if (active.status === 'restarting') {
-        status = 'starting';
-      } else if (active.process && active.process.pid && !active.process.killed) {
-        status = 'online';
-      } else {
-        status = active.status;
-      }
-    }
-    return {
-      id: config.id,
-      config,
-      status,
-      stats: active ? active.stats : { cpu: 0, memory: 0, uptime: 0 },
-      logs: active ? active.logs : [],
-      restartsCount: active ? active.restartsCount : 0,
-    };
-  });
+  const states = getBots().map(runner.getState);
   res.json({ success: true, bots: states });
 });
 
@@ -504,16 +203,16 @@ function getBotGitStatus(botId) {
   }
 }
 
-function performGitPull(botId, overrideToken) {
+async function performGitPull(botId, overrideToken) {
   const botDir = path.join(BOTS_DIR, botId);
-  const active = activeProcesses.get(botId);
-  const wasOnline = active && (active.status === 'online' || active.status === 'starting');
+  const config = getBots().find((bot) => bot.id === botId);
+  const status = config && runner.getState(config).status;
+  const wasOnline = status === 'online' || status === 'starting';
 
   broadcastLog(botId, `🔄 [GitHub Sync] Inizio sincronizzazione con repository...`);
 
   try {
-    const bots = getBots();
-    const botConfig = bots.find((b) => b.id === botId);
+    const botConfig = config;
     const branch = botConfig?.gitBranch || 'main';
     const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
 
@@ -583,7 +282,10 @@ function performGitPull(botId, overrideToken) {
 
     if (shouldRestart) {
       broadcastLog(botId, `⚡ [GitHub Sync] Riavvio immediato del bot con il nuovo codice...`);
-      restartBotProcess(botId);
+      const restarted = await restartBotProcess(botId);
+      if (!restarted.success) {
+        return { success: false, error: `Repository aggiornato. ${restarted.message}` };
+      }
     } else {
       broadcastLog(botId, `ℹ️ [GitHub Sync] Codice aggiornato. Il bot è attualmente offline.`);
     }
@@ -670,33 +372,7 @@ app.get('/api/bots/:id', (req, res) => {
   const bot = bots.find((b) => b.id === id);
   if (!bot) return res.status(404).json({ success: false, error: 'Bot non trovato' });
 
-  const active = activeProcesses.get(id);
-  const gitStatus = getBotGitStatus(id);
-  let status = 'offline';
-  if (active) {
-    if (active.manuallyStopped || active.status === 'offline' || active.status === 'stopped_by_user') {
-      status = 'offline';
-    } else if (active.status === 'restarting') {
-      status = 'starting';
-    } else if (active.process && active.process.pid && !active.process.killed) {
-      status = 'online';
-    } else {
-      status = active.status;
-    }
-  }
-
-  const state = {
-    id: bot.id,
-    config: bot,
-    status,
-    pid: active ? active.pid : undefined,
-    startedAt: active ? active.startedAt : undefined,
-    stats: active ? active.stats : { cpu: 0, memory: 0, uptime: 0 },
-    logs: active ? active.logs : [],
-    restartsCount: active ? active.restartsCount : 0,
-    gitStatus,
-  };
-
+  const state = { ...runner.getState(bot), gitStatus: getBotGitStatus(id) };
   res.json({ success: true, bot: state });
 });
 
@@ -764,23 +440,22 @@ app.put('/api/bots/:id', (req, res) => {
     }
   }
 
-  const active = activeProcesses.get(id);
-  if (active) active.config = updated;
-
   res.json({ success: true, bot: updated });
 });
 
-app.delete('/api/bots/:id', (req, res) => {
+app.delete('/api/bots/:id', async (req, res, next) => {
   const { id } = req.params;
-  stopBotProcess(id);
-  const botDir = path.join(BOTS_DIR, id);
-  if (fs.existsSync(botDir)) fs.rmSync(botDir, { recursive: true, force: true });
-
-  const bots = getBots().filter((b) => b.id !== id);
-  saveBots(bots);
-  activeProcesses.delete(id);
-
-  res.json({ success: true });
+  try {
+    const stopped = await runner.stop(id);
+    if (!stopped.success) return res.status(409).json({ success: false, error: stopped.message });
+    const botDir = path.join(BOTS_DIR, id);
+    if (fs.existsSync(botDir)) fs.rmSync(botDir, { recursive: true, force: true });
+    saveBots(getBots().filter((bot) => bot.id !== id));
+    runner.forget(id);
+    res.json({ success: true });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.post('/api/bots/reorder', (req, res) => {
@@ -794,42 +469,25 @@ app.post('/api/bots/reorder', (req, res) => {
       if (typeof item.bootOrder === 'number') b.bootOrder = item.bootOrder;
       if (typeof item.startDelay === 'number') b.startDelay = item.startDelay;
       b.updatedAt = new Date().toISOString();
-      const active = activeProcesses.get(b.id);
-      if (active) active.config = b;
     }
   }
   saveBots(bots);
   res.json({ success: true, message: 'Ordine di avvio salvato con successo' });
 });
 
-app.post('/api/bots/start-all-in-order', async (req, res) => {
-  const bots = getBots();
-  const sorted = [...bots].sort((a, b) => (a.bootOrder ?? 999) - (b.bootOrder ?? 999));
-  
-  (async () => {
-    for (const bot of sorted) {
-      const delay = (bot.startDelay || 0) * 1000;
-      if (delay > 0) {
-        broadcastLog(bot.id, `⏳ [Boot Order] Attesa di ${bot.startDelay}s prima dell'avvio...`);
-        await new Promise((r) => setTimeout(r, delay));
-      }
-      startBotProcess(bot.id);
-      if (delay === 0) {
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
-  })();
+app.post('/api/bots/start-all-in-order', (req, res) => res.json(runner.startSequence()));
 
-  res.json({ success: true, message: 'Avvio sequenziale di tutti i bot iniziato' });
-});
-
-app.post('/api/bots/:id/power', (req, res) => {
+app.post('/api/bots/:id/power', async (req, res, next) => {
   const { id } = req.params;
   const { action } = req.body;
-  if (action === 'start') return res.json(startBotProcess(id));
-  if (action === 'stop') return res.json(stopBotProcess(id));
-  if (action === 'restart') return res.json(restartBotProcess(id));
-  res.status(400).json({ success: false, error: 'Azione non valida' });
+  try {
+    if (action === 'start') return res.json(runner.start(id));
+    if (action === 'stop') return res.json(await runner.stop(id));
+    if (action === 'restart') return res.json(await runner.restart(id));
+    res.status(400).json({ success: false, error: 'Azione non valida' });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // Git & Webhook Endpoints
@@ -839,11 +497,14 @@ app.get('/api/bots/:id/git/status', (req, res) => {
   res.json({ success: true, gitStatus: status });
 });
 
-app.post('/api/bots/:id/git/pull', (req, res) => {
+app.post('/api/bots/:id/git/pull', async (req, res, next) => {
   const { id } = req.params;
   const token = req.body?.token;
-  const result = performGitPull(id, token);
-  res.json(result);
+  try {
+    res.json(await performGitPull(id, token));
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.post('/api/bots/:id/git/clone', (req, res) => {
@@ -856,7 +517,7 @@ app.post('/api/bots/:id/git/clone', (req, res) => {
 });
 
 // Universal and Bot-specific Webhook Handler
-function handleGitHubWebhook(req, res, targetBotId) {
+async function handleGitHubWebhook(req, res, targetBotId) {
   const bots = getBots();
   const event = req.headers['x-github-event'] || 'push';
   const ref = req.body?.ref || '';
@@ -899,19 +560,19 @@ function handleGitHubWebhook(req, res, targetBotId) {
       continue;
     }
 
-    const pullResult = performGitPull(bot.id);
+    const pullResult = await performGitPull(bot.id);
     results.push({ botId: bot.id, botName: bot.name, result: pullResult });
   }
 
   res.json({ success: true, deployed: true, count: matchingBots.length, results });
 }
 
-app.post('/api/bots/:id/webhook', (req, res) => {
-  handleGitHubWebhook(req, res, req.params.id);
+app.post('/api/bots/:id/webhook', (req, res, next) => {
+  handleGitHubWebhook(req, res, req.params.id).catch(next);
 });
 
-app.post('/api/github/webhook', (req, res) => {
-  handleGitHubWebhook(req, res, null);
+app.post('/api/github/webhook', (req, res, next) => {
+  handleGitHubWebhook(req, res, null).catch(next);
 });
 
 app.get('/api/bots/:id/logs', (req, res) => {
@@ -922,40 +583,31 @@ app.get('/api/bots/:id/logs', (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
 
-  const active = activeProcesses.get(id);
-  const initialLogs = active ? active.logs : [];
-  res.write(`data: ${JSON.stringify({ type: 'history', logs: initialLogs })}\n\n`);
-
-  if (!logListeners.has(id)) logListeners.set(id, new Set());
-  const listeners = logListeners.get(id);
-
-  const listener = (line) => {
+  const config = getBots().find((bot) => bot.id === id);
+  const logs = config ? runner.getState(config).logs : [];
+  res.write(`data: ${JSON.stringify({ type: 'history', logs })}\n\n`);
+  const removeListener = runner.addLogListener(id, (line) => {
     res.write(`data: ${JSON.stringify({ type: 'log', log: line })}\n\n`);
-  };
-  listeners.add(listener);
+  });
 
   const pingInterval = setInterval(() => res.write(': ping\n\n'), 15000);
 
   req.on('close', () => {
     clearInterval(pingInterval);
-    listeners.delete(listener);
+    removeListener();
   });
 });
 
 app.post('/api/bots/:id/logs', (req, res) => {
   const { id } = req.params;
   const { input, action } = req.body;
-  const active = activeProcesses.get(id);
-
   if (action === 'clear') {
-    if (active) active.logs = [];
+    runner.clearLogs(id);
     return res.json({ success: true });
   }
 
-  if (typeof input === 'string' && active && active.process) {
-    active.process.stdin?.write(input + '\n');
-    broadcastLog(id, `⌨️ > ${input}`);
-    return res.json({ success: true });
+  if (typeof input === 'string') {
+    return res.json({ success: runner.sendInput(id, input) });
   }
 
   res.status(400).json({ success: false });
@@ -1108,28 +760,5 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 [Proxmox Bot Hoster Agent] In ascolto sulla porta ${PORT}`);
   console.log(`🔑 Secret Key configurata: ${SECRET_KEY ? 'Presente' : 'Disabilitata'}`);
 
-  // Auto-Boot: Automatically restore and start all active bots in configured order on server startup/reboot
-  setTimeout(async () => {
-    const bots = getBots();
-    console.log(`🔄 [Auto-Boot] Controllo bot da avviare automaticamente all'avvio (${bots.length} configurati)...`);
-
-    const eligibleBots = bots
-      .filter((bot) => bot.enabled !== false && bot.autoRestart !== false)
-      .sort((a, b) => (a.bootOrder ?? 999) - (b.bootOrder ?? 999));
-
-    for (const bot of eligibleBots) {
-      const delaySec = bot.startDelay || 0;
-      if (delaySec > 0) {
-        console.log(`⏳ [Auto-Boot] Attesa programmata di ${delaySec}s prima di avviare #${bot.bootOrder || 'default'}: ${bot.name}...`);
-        await new Promise((r) => setTimeout(r, delaySec * 1000));
-      }
-      console.log(`🟢 [Auto-Boot] Avvio automatico bot #${bot.bootOrder || 1}: ${bot.name} (ID: ${bot.id})`);
-      startBotProcess(bot.id);
-
-      if (delaySec === 0) {
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
-  }, 1500);
+  runner.scheduleAutoBoot();
 });
-
